@@ -1,0 +1,153 @@
+# tihiro-checks
+
+A queue for mutation testing. You send a product's code and a list of files. The service runs each file in a container
+of its own, and gives each file's reports back as soon as the file ends. It runs on one machine or on several. Clients
+need only an address and a key: they do not build images or keep machines of their own.
+
+It runs Stryker for JavaScript and TypeScript, Stryker.NET and mutmut. Every tool's report has the shape of
+[mutation-testing-elements](https://github.com/stryker-mutator/mutation-testing-elements), mutmut's included.
+
+```mermaid
+flowchart LR
+    Client["Client (client/)"] -->|"HTTP: code + files"| Coordinator["Coordinator: queue, keys"]
+    Coordinator -->|"a file"| W1["Worker, machine 1"]
+    Coordinator -->|"a file"| W2["Worker, machine 2"]
+    W1 -->|"report + log"| Coordinator
+    W2 -->|"report + log"| Coordinator
+    Coordinator -->|"each file's reports, as it ends"| Client
+```
+
+## Start it
+
+You need a Linux machine with Docker.
+
+```bash
+docker build -t tihiro-checks https://github.com/servika/tihiro-checks.git
+docker run -d --name tihiro-checks --restart unless-stopped -p 8480:8480 \
+  -v /var/run/docker.sock:/var/run/docker.sock -v tihiro-checks:/data tihiro-checks
+docker logs tihiro-checks   # the first client key, shown once
+```
+
+This starts the coordinator, and a worker on the same machine. The worker uses all of the machine except 2 cores and
+2 GB, which stay with the system. It reads the load every 5 seconds and takes more files while cores and memory are
+free, so a larger machine runs more files at once with nothing to configure.
+
+| Command (`docker exec tihiro-checks ...`) | What it does |
+| --- | --- |
+| `tihiro-checks client add <name> [--max-files N]` | Creates a key for another client, shown once. `--max-files` limits how many of its files run at once |
+| `tihiro-checks worker add <name>` | Creates a key for a worker on another machine |
+| `tihiro-checks keys` | Lists the keys, without the keys themselves |
+| `tihiro-checks key remove <name>` | Revokes a key |
+
+To add a machine, give it a worker key and point it at the coordinator:
+
+```bash
+docker run -d --name tihiro-checks-worker --restart unless-stopped \
+  -v /var/run/docker.sock:/var/run/docker.sock -v tihiro-checks:/data \
+  -e TIHIRO_CHECKS_WORKER_NAME=<name> -e TIHIRO_CHECKS_WORKER_KEY=<worker key> \
+  tihiro-checks worker http://<coordinator>:8480
+```
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `TIHIRO_CHECKS_PORT` | `8480` | Port of the coordinator |
+| `TIHIRO_CHECKS_TLS_CERT`, `TIHIRO_CHECKS_TLS_KEY` | none | PEM files. With both set, the coordinator serves HTTPS |
+| `TIHIRO_CHECKS_LOCAL_WORKER` | on | `off` runs a coordinator without a worker beside it |
+| `TIHIRO_CHECKS_WORKER_NAME` | host name | How the worker is listed |
+
+## Use it from a repository
+
+```bash
+npm install github:servika/tihiro-checks#v0.1.0
+```
+
+```js
+import { checksClient, runBatch } from 'tihiro-checks/client';
+
+const client = checksClient({ url: process.env.TIHIRO_CHECKS_URL, key: process.env.TIHIRO_CHECKS_KEY });
+const { results } = await runBatch({
+  client,
+  cwd: '/path/to/product',
+  product: 'my-product',
+  stack: 'node', // node | dotnet | python
+  fileTimeoutSeconds: 1800,
+  files: ['package.json', 'package-lock.json', 'src/money.js', '.stryker-tmp/money.json'], // what to send
+  entries: [{ file: 'src/money.js', tool: 'stryker-js', config: '.stryker-tmp/money.json' }],
+  onFile: (result) => console.log(result.file, result.exitCode) // its reports are already in cwd
+});
+```
+
+- **Configs.** Each entry names a mutation tool and that file's config, under `.stryker-tmp/` or `reports/`. The config
+  must point the tool at the one file and write the report under `reports/`.
+- **Reports.** Whatever the run writes under `reports/` comes back into `cwd`.
+- **What to send.** Send the code and the dependency files, not `node_modules`.
+
+| Stack | Tool | Dependencies come from |
+| --- | --- | --- |
+| `node` | `stryker-js` | `package.json` files, `package-lock.json` |
+| `dotnet` | `stryker-net`, `stryker-js` | the above, plus project files, `Directory.*.props`, `.config/dotnet-tools.json` |
+| `python` | `mutmut` (through `images/mutmut-file.py`) | `pyproject.toml`, `requirements*.txt` |
+
+## How it works
+
+- **Two images per batch.** The first holds the dependencies. It is named after a digest of the dependency files, so a
+  product whose lock file did not change since its last batch does not install them again. Such an image is removed
+  after a week without use. The second image is the batch's code on top of the first. It is removed 10 minutes after
+  the batch's last file on that machine.
+- **One container per file.** Each container has no network, no capabilities and no root, with
+  `no-new-privileges`, limits on memory, CPU and processes, and the file's time limit (exit 124 when it runs out).
+  Dependencies are installed while the images are built, and that build has network; the runs have none.
+- **A queue of files, not of batches.** A worker takes the next file of any batch. The batch with the fewest files
+  running goes first, so two products share the machines instead of the first one taking all of them.
+- **Restarts.**
+  - The coordinator keeps its state in SQLite on its volume, so a restart or an update does not stop a batch.
+  - A worker that restarts finds the containers it started by their labels and reports them.
+  - A file whose worker stays silent for 3 minutes goes back to the queue, at most 3 times.
+- **Results.** Each file's reports wait on the coordinator until the client deletes the batch, or for 24 hours after
+  the batch ends.
+
+## Security
+
+- **The code is untrusted.** It is often written by agents. Images are built only from this repository's Dockerfiles
+  (`images/`). A batch names a tool from a fixed table (`src/shared/tools.js`), never a command. Dependency files are
+  taken out of the source one at a time, regular files only, and the rest is unpacked only inside the build.
+- **Keys.**
+  - Every request except `GET /v1/health` carries a key (`Authorization: Bearer <key>`).
+  - The coordinator keeps only a SHA-256 digest of each key.
+  - A client sees only its own batches; a worker key cannot submit batches.
+- **The Docker socket.** The service drives the machine's Docker, so whoever controls it controls the machine. Run it
+  on a machine dedicated to tests. Serve it over HTTPS (`TIHIRO_CHECKS_TLS_*`, or a reverse proxy) when it is reachable
+  from beyond a private network.
+
+## API
+
+All paths are under `/v1`, and every body is JSON unless the table says otherwise.
+
+| Method and path | Who | Body | Answer |
+| --- | --- | --- | --- |
+| `GET /health` | anyone | | `{ok, api, version}` |
+| `GET /whoami` | key | | `{role, name}` |
+| `GET /status` | key | | the workers, and the files queued and running |
+| `POST /batches` | client | `{product, stack, fileTimeoutSeconds, files: [{file, tool, config, output?}]}` | `{id}` |
+| `PUT /batches/:id/source` | client | the source, a tar | 204; the batch is queued |
+| `GET /batches/:id` | client | | the batch and each of its files |
+| `GET /batches/:id/log?after=N&wait=S` | client | | the log lines after line N; waits up to S seconds for one |
+| `GET /batches/:id/files/:idx/reports` | client | | the file's `reports/` as a gzipped tar; 204 when it wrote none |
+| `GET /batches/:id/files/:idx/log` | client | | the file's output |
+| `POST /batches/:id/stop` | client | | 204 |
+| `DELETE /batches/:id` | client | | 204; stops the batch and removes everything it holds |
+
+Log lines:
+
+- `== file <done>/<total> <exit> <seconds>s <file>` as each file ends;
+- `== exit <code>` once all files have ended (0), or when the batch was stopped (143).
+
+The routes under `/v1/work/` belong to workers (`src/coordinator/server.js`).
+
+## Develop
+
+```bash
+npm test
+```
+
+The tests use Node's test runner and a fake Docker. To try it for real, run the image on a machine with Docker.

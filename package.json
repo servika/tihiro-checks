@@ -1,0 +1,24 @@
+{
+  "name": "tihiro-checks",
+  "version": "0.1.0",
+  "description": "A queue of mutation testing runs: a coordinator that takes code and a batch of files, and workers that run each file in a container of its own",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=24"
+  },
+  "exports": {
+    "./client": "./client/index.js"
+  },
+  "files": [
+    "client/"
+  ],
+  "bin": {
+    "tihiro-checks": "bin/tihiro-checks.js"
+  },
+  "scripts": {
+    "start": "node bin/tihiro-checks.js start",
+    "test": "node --disable-warning=ExperimentalWarning --test 'test/**/*.test.js'",
+    "check": "node --check bin/tihiro-checks.js && npm test"
+  }
+}

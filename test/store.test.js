@@ -1,0 +1,154 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { KEEP_ENDED_MS, LOST_AFTER_MS, MOST_ATTEMPTS, NOT_RUN, openStore, STOPPED } from '../src/coordinator/store.js';
+import { readBatchRequest } from '../src/shared/tools.js';
+
+/**
+ * A store on a clock the test moves
+ * @returns {{store: ReturnType<typeof openStore>, clock: {now: number}}} Them
+ */
+function storeWithClock() {
+  const clock = { now: 1_000_000 };
+  return { store: openStore(':memory:', { now: () => clock.now }), clock };
+}
+
+/**
+ * A batch request of so many files
+ * @param {string} product - Its product
+ * @param {number} count - How many files
+ * @returns {ReturnType<typeof readBatchRequest>} It
+ */
+function request(product, count) {
+  return readBatchRequest({
+    product,
+    stack: 'node',
+    fileTimeoutSeconds: 60,
+    files: Array.from({ length: count }, (_, i) => ({ file: `src/${i}.js`, tool: 'stryker-js', config: `.stryker-tmp/${i}.json` }))
+  });
+}
+
+describe('the queue', () => {
+  it('gives no file of a batch whose source has not come, then gives the batches by turns', () => {
+    const { store, clock } = storeWithClock();
+    store.addKey('client', 'a');
+    store.addKey('client', 'b');
+    const first = store.createBatch('a', request('one', 3));
+    clock.now += 1;
+    const second = store.createBatch('b', request('two', 3));
+    assert.deepEqual(store.claim('w', 5, ['node']), []);
+    store.sourceArrived(first);
+    store.sourceArrived(second);
+    // Then the two batches share the worker, rather than the first taking it all
+    const claimed = store.claim('w', 4, ['node']).map((file) => `${file.batch === first ? 'one' : 'two'}:${file.idx}`);
+    assert.deepEqual(claimed, ['one:0', 'two:0', 'one:1', 'two:1']);
+    // And a worker of another stack is given none
+    assert.deepEqual(store.claim('w2', 4, ['python']), []);
+  });
+
+  it("holds a client to the files it may run at once", () => {
+    const { store } = storeWithClock();
+    store.addKey('client', 'small', 2);
+    const id = store.createBatch('small', request('one', 5));
+    store.sourceArrived(id);
+    assert.equal(store.claim('w', 5, ['node']).length, 2);
+    assert.equal(store.claim('w', 5, ['node']).length, 0);
+  });
+
+  it('ends the batch with its last file, and writes the lines a client follows', () => {
+    const { store } = storeWithClock();
+    store.addKey('client', 'a');
+    const id = store.createBatch('a', request('one', 2));
+    store.sourceArrived(id);
+    const [one, two] = store.claim('w', 2, ['node']);
+    assert.equal(store.fileEnded('other', id, one.idx, 0, 5), false, 'not the worker that holds it');
+    assert.equal(store.fileEnded('w', id, one.idx, 0, 5), true);
+    assert.equal(store.fileEnded('w', id, two.idx, 1, 7), true);
+    assert.deepEqual(
+      store.logAfter(id, 0).map((row) => row.line),
+      ['== queued', '== file 1/2 0 5s src/0.js', '== file 2/2 1 7s src/1.js', '== exit 0']
+    );
+    assert.equal(store.batch(id, 'a')?.state, 'done');
+    assert.equal(store.batch(id, 'b'), null, "another client's");
+  });
+
+  it('stops a batch: what waits ends at once, what runs is stopped on its worker', () => {
+    const { store } = storeWithClock();
+    store.addKey('client', 'a');
+    const id = store.createBatch('a', request('one', 3));
+    store.sourceArrived(id);
+    const [running] = store.claim('w', 1, ['node']);
+    store.stopBatch(id);
+    assert.deepEqual(store.heartbeat('w', [{ batch: id, idx: running.idx }]), [{ batch: id, idx: running.idx }]);
+    assert.equal(store.fileEnded('w', id, running.idx, 0, 9), false);
+    assert.equal(store.batch(id, 'a')?.state, 'stopped');
+    assert.ok(store.files(id).every((file) => file.exitCode === STOPPED));
+    assert.equal(store.logAfter(id, 0).at(-1)?.line, `== exit ${STOPPED}`);
+  });
+
+  it('puts back a file whose worker went silent, and ends it as lost after the last try', () => {
+    const { store, clock } = storeWithClock();
+    store.addKey('client', 'a');
+    const id = store.createBatch('a', request('one', 1));
+    store.sourceArrived(id);
+    for (let attempt = 1; attempt <= MOST_ATTEMPTS; attempt += 1) {
+      assert.equal(store.claim(`w${attempt}`, 1, ['node']).length, 1);
+      clock.now += LOST_AFTER_MS + 1;
+      store.reap();
+    }
+    assert.equal(store.files(id)[0].exitCode, NOT_RUN);
+    assert.equal(store.batch(id, 'a')?.state, 'done');
+    // A heartbeat keeps a file its worker's
+    const kept = store.createBatch('a', request('two', 1));
+    store.sourceArrived(kept);
+    const [file] = store.claim('w', 1, ['node']);
+    clock.now += LOST_AFTER_MS - 1000;
+    store.heartbeat('w', [{ batch: kept, idx: file.idx }]);
+    clock.now += 2000;
+    assert.equal(store.reap().requeued, 0);
+  });
+
+  it('lets an ended batch go after a day', () => {
+    const { store, clock } = storeWithClock();
+    store.addKey('client', 'a');
+    const id = store.createBatch('a', request('one', 1));
+    store.sourceArrived(id);
+    store.stopBatch(id);
+    assert.deepEqual(store.reap().expired, []);
+    clock.now += KEEP_ENDED_MS + 1;
+    assert.deepEqual(store.reap().expired, [id]);
+  });
+
+  it('keeps only a digest of a key, and knows who holds it', () => {
+    const { store } = storeWithClock();
+    const key = store.addKey('client', 'a', 3);
+    assert.match(key, /^tck_/);
+    assert.deepEqual(store.whoIs(key), { role: 'client', name: 'a', maxFiles: 3 });
+    assert.equal(store.whoIs(`${key}x`), null);
+    const renewed = store.renewKey('worker', 'local');
+    assert.match(renewed, /^tcw_/);
+    assert.notEqual(store.renewKey('worker', 'local'), renewed);
+    assert.equal(store.whoIs(renewed), null, 'the old key no longer works');
+  });
+});
+
+describe('a batch request', () => {
+  it('refuses what a batch may not ask for', () => {
+    const good = { product: 'p', stack: 'node', fileTimeoutSeconds: 60, files: [{ file: 'a.js', tool: 'stryker-js', config: '.stryker-tmp/a.json' }] };
+    assert.equal(readBatchRequest(good).files.length, 1);
+    const refused = [
+      { ...good, product: 'P q' },
+      { ...good, stack: 'ruby' },
+      { ...good, fileTimeoutSeconds: 0 },
+      { ...good, files: [] },
+      { ...good, files: [{ ...good.files[0], tool: 'mutmut' }] },
+      { ...good, files: [{ ...good.files[0], tool: 'sh' }] },
+      { ...good, files: [{ ...good.files[0], config: '../etc/passwd' }] },
+      { ...good, files: [{ ...good.files[0], config: '.stryker-tmp/../../x' }] },
+      { ...good, files: [{ ...good.files[0], output: '.stryker-tmp/out' }] },
+      { ...good, files: [{ ...good.files[0], file: 'a b.js' }] }
+    ];
+    for (const body of refused) {
+      assert.throws(() => readBatchRequest(body), Error, JSON.stringify(body));
+    }
+  });
+});
