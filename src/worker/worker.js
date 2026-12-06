@@ -46,6 +46,7 @@ const MOST_LOG_BYTES = 16 * 1024 * 1024;
  * @property {string[]} [stacks] - The stacks it runs
  * @property {() => {cores: number, busyCores: number|null, memoryFree: number}} [readMachine] - The machine now
  * @property {number} [tickMs] - How often it looks
+ * @property {number} [warmUpMs] - How long a file just started counts as taking its core already
  * @property {number} [toolWorkers] - The workers each file's tool runs
  * @property {{memory: string, cpus: number, pids: number, tmp: string, shm: string}} [limits] - Each file's container
  * @property {(line: string) => void} [say] - Where it reports
@@ -94,13 +95,14 @@ export function startWorker({
   stacks = [...STACKS],
   readMachine = machineReader(),
   tickMs = 5000,
+  warmUpMs = WARM_UP_MS,
   toolWorkers = 2,
   limits = { memory: '8g', cpus: toolWorkers + 1, pids: 4096, tmp: '4g', shm: '1g' },
   say = (line) => console.log(`[worker ${name}] ${line}`),
   fetchFn = fetch,
   wait = pause
 }) {
-  /** @type {Map<string, {batch: string, idx: number, stack: string, started: number, stopped?: boolean}>} */
+  /** @type {Map<string, {batch: string, idx: number, stack: string, started: number, stopped?: boolean, inContainer?: boolean}>} */
   const running = new Map();
   /** @type {Map<string, Promise<{image: string}|{error: string}>>} */
   const batchImages = new Map();
@@ -294,7 +296,7 @@ export function startWorker({
    */
   const runFile = async (claimed) => {
     const id = `${claimed.batch}:${claimed.idx}`;
-    /** @type {{batch: string, idx: number, stack: string, started: number, stopped?: boolean}} */
+    /** @type {{batch: string, idx: number, stack: string, started: number, stopped?: boolean, inContainer?: boolean}} */
     const file = { batch: claimed.batch, idx: claimed.idx, stack: claimed.stack, started: Date.now() };
     running.set(id, file);
     try {
@@ -332,6 +334,7 @@ export function startWorker({
         ],
         limits
       });
+      file.inContainer = started;
       if (!started) {
         await docker.remove(containerOf(claimed.batch, claimed.idx));
         const folder = path.join(dataDir, 'batches', claimed.batch, 'files', String(claimed.idx));
@@ -371,7 +374,8 @@ export function startWorker({
         batch,
         idx: Number(idx),
         stack: container.labels['tihiro-checks.stack'] ?? 'node',
-        started: Number(container.labels['tihiro-checks.started']) || Date.now()
+        started: Number(container.labels['tihiro-checks.started']) || Date.now(),
+        inContainer: true
       };
       const id = `${batch}:${idx}`;
       running.set(id, file);
@@ -437,7 +441,8 @@ export function startWorker({
         ...machine,
         perFile: stackBytes.length > 0 ? Math.max(...stackBytes) : FILE_BYTES.dotnet,
         running: running.size,
-        warmingUp: [...running.values()].filter((file) => now - file.started < WARM_UP_MS).length
+        // A file still waiting for its batch's image takes no core yet, but will: it counts as warming up.
+        warmingUp: [...running.values()].filter((file) => !file.inContainer || now - file.started < warmUpMs).length
       });
       if (count > 0) {
         const { files: claimed } = await call('POST', '/v1/work/claim', { json: { count, stacks } });

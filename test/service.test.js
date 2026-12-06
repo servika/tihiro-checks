@@ -63,7 +63,7 @@ function product() {
  * @param {{hold?: boolean}} [options] - Keep each container running until release() is called
  * @returns {Object} The fake, with what it was asked
  */
-function fakeDocker({ hold = false } = {}) {
+function fakeDocker({ hold = false, buildMs = 0 } = {}) {
   const images = new Set();
   /** @type {Map<string, {spec: any, exit: Promise<number|null>, end: (code: number|null) => void}>} */
   const containers = new Map();
@@ -77,6 +77,7 @@ function fakeDocker({ hold = false } = {}) {
     },
     async build({ tag, context }) {
       asked.builds.push(tag);
+      await new Promise((resolve) => setTimeout(resolve, buildMs));
       // The code's context holds the source; the dependencies' the dependency files alone.
       assert.ok(fs.existsSync(path.join(context, tag.startsWith('tihiro-checks-batch') ? 'source.tar' : 'deps/package.json')));
       images.add(tag);
@@ -132,11 +133,11 @@ function fakeDocker({ hold = false } = {}) {
  * @param {{hold?: boolean, dbFile?: string}} [options] - Hold the containers; keep the state in a file
  * @returns {Promise<any>} Them
  */
-async function service({ hold = false, dbFile = ':memory:' } = {}) {
+async function service({ hold = false, dbFile = ':memory:', buildMs = 0, warmUpMs = 30_000 } = {}) {
   const store = openStore(dbFile);
   const coordinator = await startCoordinator({ store, dataDir: folder(), version: 'test', port: 0, host: '127.0.0.1' });
   const url = `http://127.0.0.1:${coordinator.port}`;
-  const docker = fakeDocker({ hold });
+  const docker = fakeDocker({ hold, buildMs });
   const worker = startWorker({
     url,
     key: store.renewKey('worker', 'w1'),
@@ -145,6 +146,7 @@ async function service({ hold = false, dbFile = ':memory:' } = {}) {
     imagesDir: IMAGES,
     docker,
     tickMs: 50,
+    warmUpMs,
     readMachine: () => ({ cores: 4, busyCores: 0, memoryFree: 64 * 1024 ** 3 }),
     say: () => {},
     wait: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 50)))
@@ -288,6 +290,22 @@ describe('a batch through the service', () => {
       (error) => error instanceof ChecksError && error.status === 400
     );
     assert.equal((await client.health()).api, '1.0.0');
+  });
+
+  it('takes no more files while those it has wait for their image: they will take their cores', async () => {
+    // Given a machine of 4 idle cores, an image that takes a while to build, and files that count as warm at once
+    const { client, docker, store } = await service({ hold: true, buildMs: 400, warmUpMs: 1 });
+    const { cwd, files } = product();
+    const entries = Array.from({ length: 12 }, (_, i) => ({ file: `src/${i}.js`, tool: 'stryker-js', config: '.stryker-tmp/a.json' }));
+    const id = await client.create({ product: 'p', stack: 'node', fileTimeoutSeconds: 60, files: entries });
+    const { packFiles } = await import('../client/index.js');
+    await client.upload(id, packFiles(cwd, files));
+    // When the image builds, Then the worker holds the 4 it took first, and takes no more meanwhile
+    while (docker.asked.started.length < 4) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(store.files(id).filter((file) => file.state === 'running').length, 4);
+    await client.stop(id);
   });
 
   it('follows a batch again from where a client left it', async () => {
