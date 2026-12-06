@@ -449,6 +449,25 @@ function storeOver(db, now) {
       };
     },
 
+    /**
+     * The batches not yet ended, with how many of their files wait, run and ended
+     * @returns {{id: string, client: string, product: string, state: string, total: number, queued: number,
+     *   running: number, ended: number}[]} Them, oldest first
+     */
+    activeBatches() {
+      return /** @type {any[]} */ (
+        db
+          .prepare(
+            `select b.id, b.client, b.product, b.state, b.total,
+               sum(f.state = 'queued') as queued, sum(f.state = 'running') as running, sum(f.state = 'ended') as ended
+             from batches b join files f on f.batch = b.id
+             where b.state in ('uploading', 'queued', 'stopping')
+             group by b.id order by b.created, b.rowid`
+          )
+          .all()
+      ).map((row) => ({ ...row }));
+    },
+
     /** @returns {void} */
     close() {
       db.close();

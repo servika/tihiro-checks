@@ -294,16 +294,18 @@ describe('a batch through the service', () => {
 
   it('takes no more files while those it has wait for their image: they will take their cores', async () => {
     // Given a machine of 4 idle cores, an image that takes a while to build, and files that count as warm at once
-    const { client, docker, store } = await service({ hold: true, buildMs: 400, warmUpMs: 1 });
+    const { client, docker, store } = await service({ hold: true, buildMs: 600, warmUpMs: 1 });
     const { cwd, files } = product();
     const entries = Array.from({ length: 12 }, (_, i) => ({ file: `src/${i}.js`, tool: 'stryker-js', config: '.stryker-tmp/a.json' }));
     const id = await client.create({ product: 'p', stack: 'node', fileTimeoutSeconds: 60, files: entries });
     const { packFiles } = await import('../client/index.js');
     await client.upload(id, packFiles(cwd, files));
     // When the image builds, Then the worker holds the 4 it took first, and takes no more meanwhile
-    while (docker.asked.started.length < 4) {
-      await new Promise((resolve) => setTimeout(resolve, 20));
+    while (!docker.asked.builds.some((tag) => tag.startsWith('tihiro-checks-batch'))) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
     }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.equal(docker.asked.started.length, 0, 'the image is still building');
     assert.equal(store.files(id).filter((file) => file.state === 'running').length, 4);
     await client.stop(id);
   });

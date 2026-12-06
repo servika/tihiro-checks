@@ -406,6 +406,31 @@ export function coordinatorHandler({ store, dataDir, version }) {
   };
 }
 
+/** How often the queue's state is looked at for the log, and the longest it goes unsaid. */
+const QUEUE_LOG = Object.freeze({ everyMs: 15_000, quietMs: 5 * 60_000 });
+
+/**
+ * The queue's state in one line for the log: what waits and runs in all, each batch, and each worker
+ * @param {ReturnType<typeof import('./store.js').openStore>} store - The state
+ * @param {number} now - The time
+ * @returns {string} The line
+ */
+export function queueLine(store, now = Date.now()) {
+  const batches = store.activeBatches();
+  const { workers } = store.status();
+  const sum = (/** @type {'queued'|'running'} */ key) => batches.reduce((all, batch) => all + Number(batch[key]), 0);
+  const each = batches.map(
+    (batch) =>
+      `${batch.product} (${batch.client}) ${batch.ended}/${batch.total} ended, ${batch.running} running, ${batch.queued} waiting${batch.state === 'uploading' ? ', source not yet in' : ''}`
+  );
+  const seen = workers.map((worker) => `${worker.name} ${worker.running} running, seen ${Math.round((now - worker.seen) / 1000)}s ago`);
+  return [
+    `[queue] ${sum('queued')} waiting, ${sum('running')} running in ${batches.length} batch(es)`,
+    ...(each.length > 0 ? [`batches: ${each.join('; ')}`] : []),
+    ...(seen.length > 0 ? [`workers: ${seen.join('; ')}`] : [])
+  ].join(' | ');
+}
+
 /**
  * Start the coordinator
  * @param {Object} options - What it works with
@@ -415,9 +440,10 @@ export function coordinatorHandler({ store, dataDir, version }) {
  * @param {number} options.port - Where it listens
  * @param {string} [options.host] - On which address
  * @param {{cert: string, key: string}} [options.tls] - PEM files, for HTTPS
+ * @param {(line: string) => void} [options.say] - Where the queue's state goes
  * @returns {Promise<{server: http.Server, port: number, close: () => Promise<void>}>} The server
  */
-export async function startCoordinator({ store, dataDir, version, port, host = '0.0.0.0', tls }) {
+export async function startCoordinator({ store, dataDir, version, port, host = '0.0.0.0', tls, say = console.log }) {
   const handler = coordinatorHandler({ store, dataDir, version });
   const server = tls
     ? https.createServer({ cert: fs.readFileSync(tls.cert), key: fs.readFileSync(tls.key) }, handler)
@@ -434,6 +460,17 @@ export async function startCoordinator({ store, dataDir, version, port, host = '
     }
   }, 30_000);
   reaper.unref();
+  // The queue's state, when it changed and at least every few minutes, so the log says what waits and what runs.
+  let said = { line: '', at: 0 };
+  const queueLog = setInterval(() => {
+    const line = queueLine(store);
+    const counts = line.replace(/seen \d+s ago/g, '');
+    if (counts !== said.line || Date.now() - said.at >= QUEUE_LOG.quietMs) {
+      say(line);
+      said = { line: counts, at: Date.now() };
+    }
+  }, QUEUE_LOG.everyMs);
+  queueLog.unref();
   await new Promise((resolve) => server.listen(port, host, () => resolve(undefined)));
   const address = server.address();
   return {
@@ -442,6 +479,7 @@ export async function startCoordinator({ store, dataDir, version, port, host = '
     close: () =>
       new Promise((resolve) => {
         clearInterval(reaper);
+        clearInterval(queueLog);
         server.closeAllConnections?.();
         server.close(() => resolve(undefined));
       })

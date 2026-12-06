@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { KEEP_ENDED_MS, LOST_AFTER_MS, MOST_ATTEMPTS, NOT_RUN, openStore, STOPPED } from '../src/coordinator/store.js';
 import { readBatchRequest } from '../src/shared/tools.js';
+import { queueLine } from '../src/coordinator/server.js';
 
 /**
  * A store on a clock the test moves
@@ -128,6 +129,28 @@ describe('the queue', () => {
     assert.match(renewed, /^tcw_/);
     assert.notEqual(store.renewKey('worker', 'local'), renewed);
     assert.equal(store.whoIs(renewed), null, 'the old key no longer works');
+  });
+});
+
+describe('the queue in the log', () => {
+  it('says what waits and runs in all, in each batch and on each worker', () => {
+    // Given two batches, one with a file running on a worker, and one still without its source
+    const { store, clock } = storeWithClock();
+    store.addKey('client', 'factory');
+    const id = store.createBatch('factory', request('coworking', 3));
+    store.sourceArrived(id);
+    store.createBatch('factory', request('haku', 2));
+    const [file] = store.claim('w1', 1, ['node']);
+    store.heartbeat('w1', [{ batch: id, idx: file.idx }]);
+    clock.now += 4000;
+    // Then the line says it, oldest batch first
+    assert.equal(
+      queueLine(store, clock.now),
+      '[queue] 4 waiting, 1 running in 2 batch(es) | batches: coworking (factory) 0/3 ended, 1 running, 2 waiting; ' +
+        'haku (factory) 0/2 ended, 0 running, 2 waiting, source not yet in | workers: w1 1 running, seen 4s ago'
+    );
+    // And an empty queue says so in short
+    assert.equal(queueLine(openStore(':memory:')), '[queue] 0 waiting, 0 running in 0 batch(es)');
   });
 });
 
