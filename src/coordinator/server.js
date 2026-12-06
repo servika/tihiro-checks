@@ -5,6 +5,7 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { keyIn } from './keys.js';
 import { readBatchRequest, STACKS } from '../shared/tools.js';
+import { MOST_OPEN_BATCHES } from './store.js';
 
 /**
  * The coordinator's HTTP API. A client creates a batch, sends its source, follows its log and takes each file's
@@ -227,6 +228,9 @@ export function coordinatorHandler({ store, dataDir, version }) {
         if (maintenance) {
           throw new HttpError(503, `the service is in maintenance and takes no new batch: ${maintenance.reason}`);
         }
+        if (store.openBatches(who.name) >= MOST_OPEN_BATCHES) {
+          throw new HttpError(429, `${MOST_OPEN_BATCHES} batches of yours have not ended yet: send this one when one has`);
+        }
         let request;
         try {
           request = readBatchRequest(await readJson(req));
@@ -257,7 +261,8 @@ export function coordinatorHandler({ store, dataDir, version }) {
       'GET',
       /^\/v1\/batches\/([0-9a-f]{16})$/,
       'client',
-      ([, id], _req, res, who) => json(res, 200, { ...ownBatch(id, who.name), files: store.files(id) })
+      ([, id], _req, res, who) =>
+        json(res, 200, { ...ownBatch(id, who.name), outlook: store.outlook(id), files: store.files(id) })
     ],
     [
       'GET',
@@ -431,10 +436,10 @@ export function queueLine(store, now = Date.now()) {
   const maintenance = store.maintenance();
   const resting = new Set(store.workersInMaintenance());
   const sum = (/** @type {'queued'|'running'} */ key) => batches.reduce((all, batch) => all + Number(batch[key]), 0);
-  const each = batches.map(
-    (batch) =>
-      `${batch.product} (${batch.client}) ${batch.ended}/${batch.total} ended, ${batch.running} running, ${batch.queued} waiting${batch.state === 'uploading' ? ', source not yet in' : ''}`
-  );
+  const each = batches.map((batch) => {
+    const estimate = store.outlook(batch.id)?.estimateSeconds ?? null;
+    return `${batch.product} (${batch.client}) ${batch.ended}/${batch.total} ended, ${batch.running} running, ${batch.queued} waiting${batch.state === 'uploading' ? ', source not yet in' : ''}${estimate === null ? '' : `, about ${Math.ceil(estimate / 60)} min left`}`;
+  });
   const seen = workers.map(
     (worker) =>
       `${worker.name} ${worker.running} running${resting.has(worker.name) ? (worker.running === 0 ? ', in maintenance, drained' : ', in maintenance, draining') : ''}, seen ${Math.round((now - worker.seen) / 1000)}s ago`

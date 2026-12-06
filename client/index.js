@@ -48,13 +48,15 @@ const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /**
  * @typedef {Object} ChecksClient
  * @property {string} url - The service
- * @property {() => Promise<{ok: boolean, api: string, version: string}>} health - Whether it is there, and which
+ * @property {() => Promise<{ok: boolean, api: string, version: string, maintenance?: {reason: string, since: number}|null}>}
+ *   health - Whether it is there, which, and whether it is in maintenance (then create is refused with 503)
  * @property {() => Promise<{role: string, name: string}>} whoami - Whose the key is
  * @property {(batch: {product: string, stack: string, fileTimeoutSeconds: number,
  *   files: {file: string, tool: string, config: string, output?: string}[]}) => Promise<string>} create - A batch,
  *   waiting for its source; its id
  * @property {(id: string, source: NodeJS.ReadableStream) => Promise<void>} upload - Its source, a tar
- * @property {(id: string) => Promise<any>} batch - A batch and its files
+ * @property {(id: string) => Promise<any>} batch - A batch, its files, and its outlook: {filesLeft, clientsSharing,
+ *   slots, averageFileSeconds, estimateSeconds}, the estimate null while no file of its stack has ended
  * @property {(id: string, after: number, waitSeconds?: number) => Promise<{lines: {seq: number, line: string}[],
  *   state: string, done: number, total: number}>} log - The lines of its log after one
  * @property {(id: string, idx: number) => Promise<Buffer>} reports - A file's reports/, gzipped tar; empty when none

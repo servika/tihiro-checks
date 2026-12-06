@@ -27,6 +27,9 @@ export const KEEP_UPLOADING_MS = 3600_000;
 /** What a file that could not run, or was lost, ends with. */
 export const NOT_RUN = 70;
 
+/** The most batches a client may hold not yet ended: more waits on the client's side, not in the queue. */
+export const MOST_OPEN_BATCHES = 20;
+
 /** What each file of a stopped batch that had not ended ends with. */
 export const STOPPED = 143;
 
@@ -288,7 +291,9 @@ function storeOver(db, now) {
         where f.state = 'queued' and b.state = 'queued' and b.stack in (${places})
           and (select count(*) from files r join batches rb on rb.id = r.batch
                where r.state = 'running' and rb.client = b.client) < k.max_files
-        order by (select count(*) from files r where r.batch = f.batch and r.state = 'running'), b.created, f.idx
+        order by
+          (select count(*) from files r join batches rb on rb.id = r.batch where r.state = 'running' and rb.client = b.client),
+          (select count(*) from files r where r.batch = f.batch and r.state = 'running'), b.created, f.idx
         limit 1`);
       const take = db.prepare(
         "update files set state = 'running', worker = ?, seen = ?, started = ?, attempts = attempts + 1 where batch = ? and idx = ?"
@@ -447,6 +452,68 @@ function storeOver(db, now) {
         ),
         queued: count('queued'),
         running: count('running')
+      };
+    },
+
+    /**
+     * How many batches a client holds not yet ended
+     * @param {string} client - The client
+     * @returns {number} How many
+     */
+    openBatches(client) {
+      return Number(
+        /** @type {{n: number}} */ (
+          db
+            .prepare("select count(*) as n from batches where client = ? and state in ('uploading', 'queued', 'stopping')")
+            .get(client)
+        ).n
+      );
+    },
+
+    /**
+     * What a batch may expect: the files of its client before and in it, the clients the machines are shared by, and
+     * from the files that ended in the last day, how long it may take. An estimate, and null while nothing has ended.
+     * @param {string} id - The batch
+     * @returns {{filesLeft: number, clientsSharing: number, slots: number, averageFileSeconds: number|null,
+     *   estimateSeconds: number|null}|null} It; null for no such batch
+     */
+    outlook(id) {
+      const batch = /** @type {any} */ (db.prepare('select client, stack, created from batches where id = ?').get(id));
+      if (!batch) {
+        return null;
+      }
+      const one = (/** @type {string} */ sql, /** @type {any[]} */ ...args) =>
+        /** @type {any} */ (db.prepare(sql).get(...args));
+      const { left } = one(
+        `select count(*) as left from files f join batches b on b.id = f.batch
+         where b.client = ? and b.state in ('uploading', 'queued') and f.state in ('queued', 'running')
+           and (b.created < ? or b.id = ?)`,
+        batch.client,
+        batch.created,
+        id
+      );
+      const { clients } = one(
+        `select count(distinct b.client) as clients from files f join batches b on b.id = f.batch
+         where b.state in ('uploading', 'queued') and f.state in ('queued', 'running')`
+      );
+      // The machines' room: as many files as run now, or at least one.
+      const slots = Math.max(1, Number(one("select count(*) as n from files where state = 'running'").n));
+      const { average } = one(
+        `select avg(seconds) as average from (
+           select f.seconds from files f join batches b on b.id = f.batch
+           where b.stack = ? and f.state = 'ended' and f.exit_code not in (${NOT_RUN}, ${STOPPED}) and f.ended > ?
+           order by f.ended desc limit 200)`,
+        batch.stack,
+        now() - KEEP_ENDED_MS
+      );
+      const averageFileSeconds = average === null ? null : Math.round(average);
+      const share = Math.max(1, slots / Math.max(1, clients));
+      return {
+        filesLeft: Number(left),
+        clientsSharing: Number(clients),
+        slots,
+        averageFileSeconds,
+        estimateSeconds: averageFileSeconds === null ? null : Math.ceil(Number(left) / share) * averageFileSeconds
       };
     },
 

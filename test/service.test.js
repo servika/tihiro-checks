@@ -1,3 +1,4 @@
+import { MOST_OPEN_BATCHES } from '../src/coordinator/store.js';
 import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -329,6 +330,26 @@ describe('a batch through the service', () => {
     docker.release();
     assert.equal((await running).state, 'done');
     assert.ok(id);
+  });
+
+  it('refuses a batch past the most a client may hold open, and serves the outlook', async () => {
+    // Given a client holding as many open batches as it may
+    const { client, store } = await service({ hold: true });
+    const { entries } = product();
+    const ids = [];
+    for (let i = 0; i < MOST_OPEN_BATCHES; i += 1) {
+      ids.push(await client.create({ product: 'p', stack: 'node', fileTimeoutSeconds: 60, files: entries }));
+    }
+    // Then one more is refused with 429, and a batch carries its outlook
+    await assert.rejects(
+      client.create({ product: 'p', stack: 'node', fileTimeoutSeconds: 60, files: entries }),
+      (error) => error instanceof ChecksError && error.status === 429
+    );
+    const batch = await client.batch(ids[0]);
+    assert.equal(batch.outlook?.filesLeft, entries.length);
+    for (const id of ids) {
+      store.stopBatch(id);
+    }
   });
 
   it('follows a batch again from where a client left it', async () => {

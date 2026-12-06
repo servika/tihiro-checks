@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { KEEP_ENDED_MS, LOST_AFTER_MS, MOST_ATTEMPTS, NOT_RUN, openStore, STOPPED } from '../src/coordinator/store.js';
+import { MOST_OPEN_BATCHES } from '../src/coordinator/store.js';
 import { readBatchRequest } from '../src/shared/tools.js';
 import { queueLine } from '../src/coordinator/server.js';
 
@@ -44,6 +45,65 @@ describe('the queue', () => {
     assert.deepEqual(claimed, ['one:0', 'two:0', 'one:1', 'two:1']);
     // And a worker of another stack is given none
     assert.deepEqual(store.claim('w2', 4, ['python']), []);
+  });
+
+  it('shares the machines by client, not by batch: many batches do not buy more of them', () => {
+    // Given client a with three batches and client b with one
+    const { store, clock } = storeWithClock();
+    store.addKey('client', 'a');
+    store.addKey('client', 'b');
+    for (const name of ['a1', 'a2', 'a3']) {
+      store.sourceArrived(store.createBatch('a', request(name, 4)));
+      clock.now += 1;
+    }
+    const b = store.createBatch('b', request('b1', 4));
+    store.sourceArrived(b);
+    // When a worker takes six, Then each client gets three
+    const claimed = store.claim('w', 6, ['node']);
+    assert.equal(claimed.filter((file) => file.batch === b).length, 3);
+    // And a's three are spread over its batches
+    assert.equal(new Set(claimed.filter((file) => file.batch !== b).map((file) => file.batch)).size, 3);
+  });
+
+  it('counts the batches a client holds not yet ended', () => {
+    const { store } = storeWithClock();
+    store.addKey('client', 'a');
+    const one = store.createBatch('a', request('one', 1));
+    store.createBatch('a', request('two', 1));
+    assert.equal(store.openBatches('a'), 2);
+    store.stopBatch(one);
+    assert.equal(store.openBatches('a'), 1);
+    assert.ok(MOST_OPEN_BATCHES >= 10);
+  });
+
+  it("estimates a batch's time from the files that ended, its client's files before it, and the clients sharing", () => {
+    // Given client a's files that took 100 s each, and two clients now waiting
+    const { store, clock } = storeWithClock();
+    store.addKey('client', 'a');
+    store.addKey('client', 'b');
+    const done = store.createBatch('a', request('done', 2));
+    store.sourceArrived(done);
+    for (const file of store.claim('w', 2, ['node'])) {
+      store.fileEnded('w', done, file.idx, 0, 100);
+    }
+    assert.equal(store.outlook(done)?.estimateSeconds, 0, 'nothing left');
+    clock.now += 1;
+    const first = store.createBatch('a', request('first', 4));
+    store.sourceArrived(first);
+    clock.now += 1;
+    const second = store.createBatch('a', request('second', 4));
+    store.sourceArrived(second);
+    store.sourceArrived(store.createBatch('b', request('other', 4)));
+    store.claim('w', 4, ['node']);
+    // Then the second waits for the first: 8 files, 2 of the 4 slots its client's, 100 s a file
+    assert.deepEqual(store.outlook(second), {
+      filesLeft: 8,
+      clientsSharing: 2,
+      slots: 4,
+      averageFileSeconds: 100,
+      estimateSeconds: 400
+    });
+    assert.equal(store.outlook('nope'), null);
   });
 
   it("holds a client to the files it may run at once", () => {

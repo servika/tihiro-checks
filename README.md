@@ -136,8 +136,13 @@ const { results } = await runBatch({
 - **One container per file.** Each container has no network, no capabilities and no root, with
   `no-new-privileges`, limits on memory, CPU and processes, and the file's time limit (exit 124 when it runs out).
   Dependencies are installed while the images are built, and that build has network; the runs have none.
-- **A queue of files, not of batches.** A worker takes the next file of any batch. The batch with the fewest files
-  running goes first, so two products share the machines instead of the first one taking all of them.
+- **A queue of files, shared by client.** A worker takes the next file of any batch. The client with the fewest files
+  running goes first, then its batch with the fewest, so ten repositories share the machines evenly, and one that sends
+  many batches gets no more than one that sends a single batch. A client holds at most 20 batches not yet ended and
+  at most `--max-files` files running.
+- **An estimate.** A batch's `outlook` says how many files of its client are left up to and with it, how many clients
+  share the machines, and, from the files of its stack that ended in the last day, about how long it will take. The
+  coordinator's `[queue]` log line shows it as `about N min left`.
 - **Restarts.**
   - The coordinator keeps its state in SQLite on its volume, so a restart or an update does not stop a batch.
   - A worker that restarts finds the containers it started by their labels and reports them.
@@ -167,9 +172,9 @@ All paths are under `/v1`, and every body is JSON unless the table says otherwis
 | `GET /health` | anyone | | `{ok, api, version, maintenance}`; `maintenance` is `{reason, since}` or null |
 | `GET /whoami` | key | | `{role, name}` |
 | `GET /status` | key | | the workers, and the files queued and running |
-| `POST /batches` | client | `{product, stack, fileTimeoutSeconds, files: [{file, tool, config, output?}]}` | `{id}`; 503 in maintenance |
+| `POST /batches` | client | `{product, stack, fileTimeoutSeconds, files: [{file, tool, config, output?}]}` | `{id}`; 503 in maintenance; 429 while the client holds 20 batches not yet ended |
 | `PUT /batches/:id/source` | client | the source, a tar | 204; the batch is queued |
-| `GET /batches/:id` | client | | the batch and each of its files |
+| `GET /batches/:id` | client | | the batch, each of its files, and `outlook`: `{filesLeft, clientsSharing, slots, averageFileSeconds, estimateSeconds}` |
 | `GET /batches/:id/log?after=N&wait=S` | client | | the log lines after line N; waits up to S seconds for one |
 | `GET /batches/:id/files/:idx/reports` | client | | the file's `reports/` as a gzipped tar; 204 when it wrote none |
 | `GET /batches/:id/files/:idx/log` | client | | the file's output |
