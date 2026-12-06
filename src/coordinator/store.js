@@ -43,6 +43,7 @@ create table if not exists files (
 create index if not exists files_state on files (state);
 create table if not exists log (batch text not null, seq integer not null, line text not null, primary key (batch, seq));
 create table if not exists workers (name text primary key, seen integer not null, running integer not null);
+create table if not exists maintenance (scope text primary key, reason text not null, since integer not null);
 `;
 
 /**
@@ -277,7 +278,7 @@ function storeOver(db, now) {
      * @returns {Claimed[]} The files, now running on it
      */
     claim(worker, count, stacks) {
-      if (count < 1 || stacks.length === 0) {
+      if (count < 1 || stacks.length === 0 || this.maintenance(worker)) {
         return [];
       }
       const places = stacks.map(() => '?').join(', ');
@@ -466,6 +467,46 @@ function storeOver(db, now) {
           )
           .all()
       ).map((row) => ({ ...row }));
+    },
+
+    /**
+     * Put the service, or one worker, in maintenance, or take it out: the service takes no new batch, a worker no new
+     * file, and what is under way goes to its end
+     * @param {string|null} worker - The worker; null for the whole service
+     * @param {string|null} reason - Why, shown to clients; null to end the maintenance
+     * @returns {void}
+     */
+    setMaintenance(worker, reason) {
+      const scope = worker === null ? 'service' : `worker:${worker}`;
+      if (reason === null) {
+        db.prepare('delete from maintenance where scope = ?').run(scope);
+      } else {
+        db.prepare(
+          'insert into maintenance (scope, reason, since) values (?, ?, ?) on conflict (scope) do update set reason = excluded.reason'
+        ).run(scope, reason, now());
+      }
+    },
+
+    /**
+     * Whether the service, or one worker, is in maintenance
+     * @param {string|null} [worker] - The worker; null or none for the whole service
+     * @returns {{reason: string, since: number}|null} Why and since when; null when it is not
+     */
+    maintenance(worker = null) {
+      const row = db
+        .prepare('select reason, since from maintenance where scope = ?')
+        .get(worker === null ? 'service' : `worker:${worker}`);
+      return row ? /** @type {any} */ ({ ...row }) : null;
+    },
+
+    /**
+     * The workers in maintenance
+     * @returns {string[]} Their names
+     */
+    workersInMaintenance() {
+      return /** @type {{scope: string}[]} */ (
+        db.prepare("select scope from maintenance where scope like 'worker:%' order by scope").all()
+      ).map((row) => row.scope.slice('worker:'.length));
     },
 
     /** @returns {void} */

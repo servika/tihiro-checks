@@ -16,6 +16,8 @@ full picture; this file holds what an agent must do and must not do.
 3. **Check the service before sending work.** Call `client.health()`, which also refuses an API of another major
    version. Then call `client.whoami()`, which proves the key works. If either fails, run the checks locally, or report
    that the service is unreachable. Do not retry in a loop: the client already retries a service that does not answer.
+4. **A service in maintenance takes no new batch.** `health()` then carries `maintenance: {reason, since}`, and
+   `create` fails with status 503. Run the checks locally, or wait, and say why; do not turn maintenance off yourself.
 
 ### Make a batch
 

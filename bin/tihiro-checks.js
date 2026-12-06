@@ -8,6 +8,10 @@
 //   tihiro-checks worker add <name>           a key for a worker on another machine, shown once
 //   tihiro-checks keys                        the keys there are, without the keys
 //   tihiro-checks key remove <name>           take a key back
+//   tihiro-checks maintenance on [--worker <name>] [reason]
+//                                             no new batch (or, for a worker, no new file); what runs goes to its end
+//   tihiro-checks maintenance off [--worker <name>]
+//   tihiro-checks maintenance                 whether it is on, and what still runs
 //
 // Environment: TIHIRO_CHECKS_DATA (/data), TIHIRO_CHECKS_PORT (8480), TIHIRO_CHECKS_TLS_CERT and _TLS_KEY (PEM files,
 // for HTTPS), TIHIRO_CHECKS_LOCAL_WORKER=off (a coordinator without a worker), TIHIRO_CHECKS_WORKER_NAME.
@@ -122,6 +126,38 @@ function join(url) {
   });
 }
 
+/**
+ * Put the service or a worker in maintenance, take it out, or say how it stands
+ * @param {string|undefined} action - on, off, or none to ask
+ * @param {string[]} rest - [--worker <name>] and the reason
+ * @returns {void}
+ */
+function maintenance(action, rest) {
+  const state = store();
+  const at = rest.indexOf('--worker');
+  const worker = at === -1 ? null : holderName(rest[at + 1]);
+  const words = at === -1 ? rest : [...rest.slice(0, at), ...rest.slice(at + 2)];
+  const what = worker === null ? 'the service' : `worker ${worker}`;
+  if (action === 'on') {
+    const reason = words.join(' ').trim().slice(0, 200) || 'maintenance';
+    state.setMaintenance(worker, reason);
+    console.log(`${what} is in maintenance (${reason}): ${worker === null ? 'no new batch is taken' : 'it takes no new file'}; what runs goes to its end.`);
+  } else if (action === 'off') {
+    state.setMaintenance(worker, null);
+    console.log(`${what} is back at work.`);
+  } else if (action === undefined) {
+    const on = state.maintenance();
+    console.log(on ? `the service: in maintenance since ${new Date(on.since).toISOString()} (${on.reason})` : 'the service: at work');
+    for (const name of state.workersInMaintenance()) {
+      console.log(`worker ${name}: in maintenance`);
+    }
+    const { queued, running } = state.status();
+    console.log(`${queued} waiting, ${running} running${on && queued + running === 0 ? ': drained, safe to restart' : ''}`);
+  } else {
+    fail('maintenance on [--worker <name>] [reason] | maintenance off [--worker <name>] | maintenance');
+  }
+}
+
 const [command, sub, ...rest] = process.argv.slice(2);
 if (command === 'start') {
   await start();
@@ -150,6 +186,8 @@ if (command === 'start') {
     fail(`there is no key of ${name}`);
   }
   console.log(`The key of ${name} no longer works.`);
+} else if (command === 'maintenance') {
+  maintenance(sub, rest);
 } else {
-  fail('start | worker <URL> | client add <name> [--max-files N] | worker add <name> | keys | key remove <name>');
+  fail('start | worker <URL> | client add <name> [--max-files N] | worker add <name> | keys | key remove <name> | maintenance [on|off]');
 }

@@ -211,12 +211,22 @@ export function coordinatorHandler({ store, dataDir, version }) {
   /** @type {[string, RegExp, 'client'|'worker'|'any', (match: string[], req: http.IncomingMessage, res: http.ServerResponse, who: {role: string, name: string}) => Promise<void>|void][]} */
   const routes = [
     ['GET', /^\/v1\/whoami$/, 'any', (_m, _req, res, who) => json(res, 200, { role: who.role, name: who.name })],
-    ['GET', /^\/v1\/status$/, 'any', (_m, _req, res) => json(res, 200, store.status())],
+    [
+      'GET',
+      /^\/v1\/status$/,
+      'any',
+      (_m, _req, res) =>
+        json(res, 200, { ...store.status(), maintenance: store.maintenance(), workersInMaintenance: store.workersInMaintenance() })
+    ],
     [
       'POST',
       /^\/v1\/batches$/,
       'client',
       async (_m, req, res, who) => {
+        const maintenance = store.maintenance();
+        if (maintenance) {
+          throw new HttpError(503, `the service is in maintenance and takes no new batch: ${maintenance.reason}`);
+        }
         let request;
         try {
           request = readBatchRequest(await readJson(req));
@@ -374,7 +384,7 @@ export function coordinatorHandler({ store, dataDir, version }) {
     try {
       const url = new URL(req.url ?? '/', 'http://x');
       if (req.method === 'GET' && url.pathname === '/v1/health') {
-        json(res, 200, { ok: true, api: API_VERSION, version });
+        json(res, 200, { ok: true, api: API_VERSION, version, maintenance: store.maintenance() });
         return;
       }
       const key = keyIn(req.headers.authorization);
@@ -418,14 +428,23 @@ const QUEUE_LOG = Object.freeze({ everyMs: 15_000, quietMs: 5 * 60_000 });
 export function queueLine(store, now = Date.now()) {
   const batches = store.activeBatches();
   const { workers } = store.status();
+  const maintenance = store.maintenance();
+  const resting = new Set(store.workersInMaintenance());
   const sum = (/** @type {'queued'|'running'} */ key) => batches.reduce((all, batch) => all + Number(batch[key]), 0);
   const each = batches.map(
     (batch) =>
       `${batch.product} (${batch.client}) ${batch.ended}/${batch.total} ended, ${batch.running} running, ${batch.queued} waiting${batch.state === 'uploading' ? ', source not yet in' : ''}`
   );
-  const seen = workers.map((worker) => `${worker.name} ${worker.running} running, seen ${Math.round((now - worker.seen) / 1000)}s ago`);
+  const seen = workers.map(
+    (worker) =>
+      `${worker.name} ${worker.running} running${resting.has(worker.name) ? (worker.running === 0 ? ', in maintenance, drained' : ', in maintenance, draining') : ''}, seen ${Math.round((now - worker.seen) / 1000)}s ago`
+  );
+  const drained = sum('queued') + sum('running') === 0;
   return [
     `[queue] ${sum('queued')} waiting, ${sum('running')} running in ${batches.length} batch(es)`,
+    ...(maintenance
+      ? [`MAINTENANCE (${maintenance.reason}): no new batches; ${drained ? 'drained, safe to restart' : 'draining'}`]
+      : []),
     ...(each.length > 0 ? [`batches: ${each.join('; ')}`] : []),
     ...(seen.length > 0 ? [`workers: ${seen.join('; ')}`] : [])
   ].join(' | ');

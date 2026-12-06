@@ -310,6 +310,27 @@ describe('a batch through the service', () => {
     await client.stop(id);
   });
 
+  it('refuses a new batch in maintenance, says so in health, and runs the batches it had to their end', async () => {
+    // Given a batch under way, and then the service in maintenance
+    const { client, store, docker } = await service({ hold: true });
+    const { cwd, files, entries } = product();
+    let id = '';
+    const running = runBatch({ client, cwd, product: 'p', stack: 'node', fileTimeoutSeconds: 60, files, entries, onBatch: (batch) => { id = batch; } });
+    while (docker.asked.started.length < 2) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    store.setMaintenance(null, 'update');
+    // Then health says it, a new batch is refused with the reason, and the one under way ends
+    assert.deepEqual((await client.health()).maintenance?.reason, 'update');
+    await assert.rejects(
+      client.create({ product: 'p', stack: 'node', fileTimeoutSeconds: 60, files: entries }),
+      (error) => error instanceof ChecksError && error.status === 503 && /maintenance.*update/.test(error.message)
+    );
+    docker.release();
+    assert.equal((await running).state, 'done');
+    assert.ok(id);
+  });
+
   it('follows a batch again from where a client left it', async () => {
     const { client } = await service();
     const { cwd, files, entries } = product();

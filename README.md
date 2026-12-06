@@ -38,6 +38,10 @@ free, so a larger machine runs more files at once with nothing to configure.
 | `tihiro-checks worker add <name>` | Creates a key for a worker on another machine |
 | `tihiro-checks keys` | Lists the keys, without the keys themselves |
 | `tihiro-checks key remove <name>` | Revokes a key |
+| `tihiro-checks maintenance on [reason]` | Takes no new batch; what is queued and running goes to its end |
+| `tihiro-checks maintenance on --worker <name> [reason]` | One machine takes no new file; the others carry on |
+| `tihiro-checks maintenance off [--worker <name>]` | Back at work |
+| `tihiro-checks maintenance` | Whether it is on, and how many files still wait and run |
 
 ### Get a client key
 
@@ -59,6 +63,18 @@ A client needs two values: the coordinator's address, `http://<machine>:8480`, a
    A client may use other names for these variables. AI-factory, for example, reads `TIHIRO_CHECK_SERVER` and
    `TIHIRO_CHECK_SERVICE_KEY`.
 4. **A leaked key.** Revoke it with `tihiro-checks key remove <name>` and give the client a new one.
+
+### Update or restart without breaking batches
+
+1. `docker exec tihiro-checks tihiro-checks maintenance on "update to 0.2"`. A new batch is refused with 503 and the
+   reason, so a client runs its checks elsewhere; batches already sent go on.
+2. Wait for the log's `[queue]` line to say `drained, safe to restart`, or for `tihiro-checks maintenance` to say so.
+3. Restart or replace the container, then `tihiro-checks maintenance off`. Maintenance is kept in `/data`, so it
+   outlives the restart until you turn it off.
+
+A worker restarted mid-file takes up its running containers again, so a restart without draining loses no file either;
+maintenance is for when you would rather not rely on that. For one machine, use `--worker <name>`: it finishes its
+files and the other machines take the queue.
 
 ### Add a machine
 
@@ -148,10 +164,10 @@ All paths are under `/v1`, and every body is JSON unless the table says otherwis
 
 | Method and path | Who | Body | Answer |
 | --- | --- | --- | --- |
-| `GET /health` | anyone | | `{ok, api, version}` |
+| `GET /health` | anyone | | `{ok, api, version, maintenance}`; `maintenance` is `{reason, since}` or null |
 | `GET /whoami` | key | | `{role, name}` |
 | `GET /status` | key | | the workers, and the files queued and running |
-| `POST /batches` | client | `{product, stack, fileTimeoutSeconds, files: [{file, tool, config, output?}]}` | `{id}` |
+| `POST /batches` | client | `{product, stack, fileTimeoutSeconds, files: [{file, tool, config, output?}]}` | `{id}`; 503 in maintenance |
 | `PUT /batches/:id/source` | client | the source, a tar | 204; the batch is queued |
 | `GET /batches/:id` | client | | the batch and each of its files |
 | `GET /batches/:id/log?after=N&wait=S` | client | | the log lines after line N; waits up to S seconds for one |

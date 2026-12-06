@@ -132,6 +132,37 @@ describe('the queue', () => {
   });
 });
 
+describe('maintenance', () => {
+  it('stops a worker in maintenance taking files, and lets it take them again after', () => {
+    // Given a queued batch and a worker in maintenance
+    const { store } = storeWithClock();
+    store.addKey('client', 'a');
+    const id = store.createBatch('a', request('one', 2));
+    store.sourceArrived(id);
+    store.setMaintenance('w1', 'new disk');
+    // Then it takes none, another worker takes them, and out of maintenance it takes again
+    assert.deepEqual(store.claim('w1', 2, ['node']), []);
+    assert.equal(store.claim('w2', 1, ['node']).length, 1);
+    store.setMaintenance('w1', null);
+    assert.equal(store.claim('w1', 1, ['node']).length, 1);
+    assert.deepEqual(store.workersInMaintenance(), []);
+  });
+
+  it("says the service's maintenance in the log, and when it has drained", () => {
+    // Given the service in maintenance with a file running
+    const { store, clock } = storeWithClock();
+    store.addKey('client', 'a');
+    const id = store.createBatch('a', request('one', 1));
+    store.sourceArrived(id);
+    const [file] = store.claim('w', 1, ['node']);
+    store.setMaintenance(null, 'update to 0.2');
+    assert.match(queueLine(store, clock.now), /MAINTENANCE \(update to 0\.2\): no new batches; draining/);
+    // When the file ends, Then it is drained
+    store.fileEnded('w', id, file.idx, 0, 1);
+    assert.match(queueLine(store, clock.now), /drained, safe to restart/);
+  });
+});
+
 describe('the queue in the log', () => {
   it('says what waits and runs in all, in each batch and on each worker', () => {
     // Given two batches, one with a file running on a worker, and one still without its source
