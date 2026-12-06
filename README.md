@@ -39,6 +39,29 @@ free, so a larger machine runs more files at once with nothing to configure.
 | `tihiro-checks keys` | Lists the keys, without the keys themselves |
 | `tihiro-checks key remove <name>` | Revokes a key |
 
+### Get a client key
+
+A client needs two values: the coordinator's address, `http://<machine>:8480`, and a client key, `tck_...`.
+
+1. **The first key.** The coordinator prints one on its first start, under "The first client key, shown once". Read it
+   with `docker logs tihiro-checks`, or in Portainer under Containers, tihiro-checks, then Logs.
+2. **A key per client.** Run `tihiro-checks client add <name>` inside the container. With the command line, that is
+   `docker exec tihiro-checks tihiro-checks client add ai-factory`. In Portainer, open Containers, tihiro-checks, then
+   Console, connect with `/bin/sh`, and run `tihiro-checks client add ai-factory`. The key is printed once. Copy it
+   before you close the console, because the coordinator keeps only its digest and cannot show it again.
+3. **Where to put it.** Put the key in the client's environment, never in a repository:
+
+   ```bash
+   TIHIRO_CHECKS_URL=http://<machine>:8480
+   TIHIRO_CHECKS_KEY=tck_...
+   ```
+
+   A client may use other names for these variables. AI-factory, for example, reads `TIHIRO_CHECK_SERVER` and
+   `TIHIRO_CHECK_SERVICE_KEY`.
+4. **A leaked key.** Revoke it with `tihiro-checks key remove <name>` and give the client a new one.
+
+### Add a machine
+
 To add a machine, give it a worker key and point it at the coordinator:
 
 ```bash
